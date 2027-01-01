@@ -1,0 +1,34 @@
+name: Test
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [macos-26, macos-15]
+    runs-on: ${{ matrix.mac }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build
+        run: mac/build.sh
+      - name: Test
+        run: tests/run
+      - name: Install, on a Mac that has no trackball
+        run: ./install.sh --yes
+      - name: nape says that the trackball isn't plugged in
+        run: |
+          code=0
+          said="$(nape 2>&1)" || code=$?
+          echo "$said"
+          [ "$code" -eq 1 ]
+          [[ "$said" == *"isn't plugged in"* ]]
+      - name: Uninstall
+        run: ./uninstall.sh --yes

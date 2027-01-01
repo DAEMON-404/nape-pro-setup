@@ -1,0 +1,125 @@
+# Nape Pro: everything you may want to change. Save the file and it is in use a moment later.
+# (If the app isn't running: nape apply. If a change was a mistake: nape undo.)
+#
+# The buttons are 01, 02, 03, 04, M1 and M2, as in Keychron's launcher. `nape live` shows which is which.
+# On a button goes a name from `nape actions` such as "copy", a shortcut such as "cmd+shift+n", or one of these:
+#    "open Safari"    "open ~/Downloads"    "open https://example.com"    "run top"    "shortcut My Shortcut"
+# A few words and a colon in front are what the cheat sheet calls it:  "New note: cmd+n"
+
+[trackball]
+side     = "bottom"         # the side M1 and M2 are on, as it lies in front of you: bottom (towards you), right, left or top
+# angle  = 5                # only if the pointer drifts off to one side: the exact angle. 0 is bottom, 90 left, 180 top, 270 right
+keyboard = "US"             # your Mac's keyboard layout, so that undo is undo on every keyboard
+
+[speed]                     # of the pointer: 400 to 4000, in steps of 50. This is kept on the trackball
+pointer    = 1600
+second_set = 600            # while the second set is on: slow, for small targets. The same number as above switches that off
+
+# ---- the buttons: ["press", "hold"] ----
+
+[everyday]
+"M1" = "click"              # nothing on its hold: that would delay every click
+"M2" = ["right click", "switch apps"]
+"04" = ["copy", "paste"]
+"02" = ["spotlight", "second set"]
+"03" = ["Quick Look: space", "ball scrolls"]
+"01" = ["back", "spaces: ball shortcuts"]
+wheel = "scroll"
+
+[second_set]                # what the others do while the button with "second set" is down
+"M1" = ["enter", "open copied link"]
+"M2" = ["new tab", "reopen tab"]
+"04" = ["cut", "paste plain"]
+"03" = ["backspace", "delete word"]
+"01" = ["address bar", "find"]
+wheel = "volume"            # scroll, scroll reversed, scroll sideways, volume, arrow keys, zoom or tabs
+
+[ball]                      # keep the button with "ball shortcuts" down and roll
+up    = "all windows"
+down  = "app windows"
+left  = "space left"
+right = "space right"
+
+[together]                  # two buttons at once
+"M1+M2" = ["enter", "select all"]
+"03+M1" = ["escape", "settings"]
+"01+M1" = ["undo", "redo"]
+"04+M1" = ["play / pause", "mute"]
+"01+M2" = ["next tab", "switch tabs"]         # keep both down, turn the wheel, let go on the tab you want
+"03+M2" = ["close", "quit app"]
+"01+03" = ["cheat sheet", "cheat sheet pdf"]
+"01+04" = ["screenshot area", "screenshot tools"]
+"04+M2" = ["open Safari", "open Mail"]         # press again and you are back where you were
+"03+04" = ["open Notes", "open Messages"]
+"02+M1" = "ring"             # one thing: the same whether you press or hold
+
+# ---- what changes with the app in front ----
+# Up to three of these. Call them what you like, and put in the apps they are for. What isn't mentioned stays as in
+# [everyday]. One action changes what a press does and leaves the hold alone; two change both.
+
+[mode.Browser]
+apps = ["Safari", "Google Chrome", "Firefox", "Arc", "Dia", "Zen", "Brave Browser", "Microsoft Edge", "Orion", "Vivaldi",
+        "Opera", "LibreWolf", "Chromium"]
+"03" = "middle click"
+"01" = "back"
+
+[mode.Writing]
+apps = ["Notes", "Messages", "TextEdit", "Pages", "Microsoft Word", "Obsidian", "Bear", "Notion", "Slack", "Discord",
+        "Telegram", "WhatsApp", "Signal", "Visual Studio Code", "Cursor", "Zed", "Xcode", "Sublime Text"]
+"03" = "backspace"
+"01" = "undo"
+
+[mode.Terminal]
+apps = ["Terminal", "iTerm", "Ghostty", "kitty", "WezTerm", "Warp", "Alacritty"]
+"03" = "last command"
+"01" = "new tab"
+
+[follow]
+on       = true             # false: always [everyday]
+announce = true             # a small note on the screen when the buttons change
+
+[hold]                      # in seconds
+repeat_after = 0.6          # a held button waits this long before it repeats (backspace, for one)
+repeat_every = 0.08         # and then repeats this often; the Mac's own keys do it every 0.033 at their fastest
+hint_after   = 0.7          # the second set on for this long and nothing pressed: show what the other buttons do. 0 = never
+
+[run]
+terminal = "Terminal"       # where "run ..." opens
+
+# ---- the ring: eight places round the pointer. Keep its buttons down, roll the ball towards something, let go ----
+# Let go without rolling and it stays open for a click. The wheel turns to the next page; the first one is where it opens.
+# A page has up to eight places: up, "up right", right, "down right", down, "down left", left and "up left". What goes in
+# one is written as for a button, only it can't press keys. The ones in { } also pick a picture: the name of one of Apple's
+# SF Symbols (the free app of that name shows them all).
+
+[ring.Apps]
+up           = "open Finder"
+"up right"   = "open Safari"
+right        = "open Mail"
+"down right" = "open Messages"
+down         = "open Notes"
+"down left"  = "open Calendar"
+left         = "open Music"
+"up left"    = "open System Settings"
+
+[ring.Places]
+up           = "open ~"
+"up right"   = "open ~/Desktop"
+right        = "open ~/Downloads"
+"down right" = "open ~/Documents"
+down         = "open /Applications"
+"down left"  = "open ~/Pictures"
+left         = "open ~/Movies"
+"up left"    = "open ~/Music"
+
+[ring.Link]                 # what to do with the link you copied
+up           = "Open it: open copied link"
+right        = "To the phone: qr code"
+down         = { do = "open https://web.archive.org/web/*/$LINK", label = "Older copies", symbol = "clock.arrow.circlepath" }
+left         = { do = "open https://translate.google.com/translate?sl=auto&tl=en&u=$LINK", label = "In English", symbol = "character.bubble" }
+
+[ring.Trackball]
+up           = "cheat sheet"
+right        = "live view"
+down         = "Settings: nape settings"
+left         = "practice"

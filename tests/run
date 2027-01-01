@@ -1,0 +1,67 @@
+#!/usr/bin/python3
+"""tests/run [WORD...]    Runs the tests, or those with one of the words in their name. It shows what failed and says one line at the end.
+
+It takes half of this Mac's processors. NAPE_JOBS=2 tests/run takes two.
+"""
+import os, shutil, signal, sys, tempfile, time, unittest
+from concurrent.futures import ProcessPoolExecutor
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+MINUTES = 2                                                 # a test that takes longer hangs
+
+
+def tests(suite=None):
+    """All there are. A file that Python can't read counts as a test that fails."""
+    for t in unittest.defaultTestLoader.discover(HERE, "test_*.py") if suite is None else suite:
+        if isinstance(t, unittest.TestSuite): yield from tests(t)
+        else: yield t
+
+
+class Result(unittest.TestResult):
+    def startTest(self, test):
+        super().startTest(test)
+        signal.alarm(60 * MINUTES)
+    def stopTest(self, test):
+        signal.alarm(0)
+        super().stopTest(test)
+
+
+def hangs(*_): raise AssertionError("stopped after %d minutes" % MINUTES)
+
+
+def prepare():
+    """In each process that runs tests."""
+    signal.signal(signal.SIGALRM, hangs)
+    signal.signal(signal.SIGINT, signal.SIG_DFL)            # ctrl+C ends it without a word
+
+
+def run(names):
+    """-> the name and the complaint of each that failed, and why others were left out"""
+    result = Result()
+    unittest.TestSuite(t for t in tests() if t.id() in names).run(result)
+    return [(t.id(), said) for t, said in result.errors + result.failures], [why for _, why in result.skipped]
+
+
+def main(words):
+    os.environ["NAPE_TESTS"] = shared = os.path.realpath(tempfile.mkdtemp(prefix="nape-tests-"))      # for tests/common.py
+    try:
+        began, classes, failed, left_out = time.time(), {}, 0, []
+        for t in tests():
+            if not words or any(w.lower() in t.id().lower() for w in words): classes.setdefault(type(t), []).append(t.id())
+        count = sum(map(len, classes.values()))
+        if not count: print("There is no such test."); return 1
+        with ProcessPoolExecutor(int(os.environ.get("NAPE_JOBS") or max(1, os.cpu_count() // 2)), initializer=prepare) as pool:
+            for complaints, reasons in pool.map(run, sorted(classes.values(), key=len, reverse=True)):
+                for complaint in complaints: print("%s\n%s" % complaint, flush=True)
+                failed += len({name.split()[0] for name, _ in complaints})      # a test can fail in several of its parts
+                left_out += reasons
+        said = "Failed: %d of %d" % (failed, count) if failed else "Passed: %d" % (count - len(left_out))
+        if left_out: said += ", left out: %d (%s)" % (len(left_out), ", ".join(sorted(set(left_out))))
+        print("%s. It took %d seconds." % (said, time.time() - began))
+        return int(failed > 0)
+    except KeyboardInterrupt: return 130
+    finally: shutil.rmtree(shared, ignore_errors=True)
+
+
+if __name__ == "__main__": sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,997 @@
+#!/usr/bin/python3
+"""nape: what the buttons of your Keychron Nape Pro do, from the terminal.
+
+  nape                    is everything all right, and if not, what to do
+  nape setup              a few questions, and then settings.toml is yours.
+                          --fresh starts over, --yes takes the usual answers,
+                          --no-device leaves the trackball alone
+  nape edit               open settings.toml. Save it, and it is in use
+  nape apply              put settings.toml to use, and check the trackball
+  nape undo               back to the settings before the last change. Again,
+                          and it is the newer ones
+
+  nape use MODE APP       which buttons an app gets, such as
+                          nape use browser Arc, or nape use everyday Slack
+  nape open BUTTONS APP   which app two buttons open: nape open 04+M2 Arc.
+                          When you hold them: nape open 04+M2 hold Mail
+  nape speed NUMBER       of the pointer, 400 to 4000. With the second set on:
+                          nape speed second 600
+  nape actions [WORD]     everything a button can do, or what has WORD in it
+
+  nape sheet              the cheat sheet on the screen
+  nape pdf                the cheat sheet as a PDF
+  nape ring               the ring
+  nape live               the trackball on the screen, as you press it
+  nape practice           it names something, you press the buttons for it
+  nape qr                 the link you copied, as a code for your phone
+  nape mode NAME          these buttons until you change app: nape mode browser.
+                          nape mode auto follows the app in front again
+  nape follow on|off      whether the buttons change with the app in front
+
+  nape check              compare everything on the trackball with settings.toml
+  nape apply --over       also undo what you changed in Keychron's launcher
+  nape test [SECONDS]     press buttons, and read what each of them sends
+  nape keyboard           what your keyboard layout is called
+  nape backup [FILE]      keep the buttons, angles and speeds in a file
+  nape restore [FILE]     put one back. Without FILE it is what was on the
+                          trackball before anything was put on it from here
+  nape restart            start the app in the menu bar again
+  nape doctor             the same as nape on its own
+"""
+import contextlib, difflib, fcntl, glob, hashlib, inspect, itertools, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, textwrap, time
+
+DIR = os.environ.get("NAPE_DIR") or os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, DIR + "/lib")
+import build, sheet
+from actions import ALSO, BY_NAME, DIGITS, GROUPS, MODS, SENTENCES, THROUGH, WHEEL, WINDOW, Reader, Wrong
+from build import tomllib
+
+SETTINGS, MADE, BACKUPS = DIR + "/settings.toml", DIR + "/made", DIR + "/backups"
+CTL, APP = DIR + "/build/napectl", DIR + "/build/Nape.app/Contents/MacOS/Nape"
+LAYOUT, ORDERS = "/nape-layers.json", "/app.json"           # in made/: for the trackball, and for the app
+FILES = (LAYOUT, "/sheet.json", ORDERS)                     # the last one says which settings.toml is in use, so it changes last
+FIRST = BACKUPS + "/first.json"                             # the trackball before anything was put on it from here. Once that is back on it, this gets another name
+HALF = BACKUPS + "/half-written.json"                       # and before a write that didn't get to its end (napectl writes this one)
+WRITTEN = BACKUPS + "/last-written.json"                    # what was put on it last. With it napectl knows what was changed on it since
+APPLIED, BEFORE = BACKUPS + "/applied/settings.toml", BACKUPS + "/before/settings.toml"      # for undo: the one in use, and the one before
+LABEL = "io.github.daemon-404.nape-pro-setup"
+AGENT, PLIST = "gui/%d/%s" % (os.getuid(), LABEL), os.path.expanduser("~/Library/LaunchAgents/%s.plist" % LABEL)
+PLACES = ("/Applications", "~/Applications", "/System/Applications", "/System/Cryptexes/App/System/Applications")      # Safari is in the last one
+PLAIN = bool(os.environ.get("NAPE_PLAIN"))                  # the app runs this too, and shows every line on the screen as it comes
+MARKS = {"ok": ("✓", 32), "warn": ("!", 33), "bad": ("✗", 31), "note": ("·", 2)}      # and their colours
+KEPT = "Changed on the trackball itself, so it stays. nape apply --over puts settings.toml back"
+
+
+class Stop(Exception):
+    """A sentence for the person who asked, and the end of the command. code: 1 it didn't work, 2 it was asked wrongly."""
+    def __init__(self, why, code=1):
+        super().__init__(why)
+        self.code = code
+
+
+class Unplugged(Stop):
+    """The trackball's cable isn't in. Much works without it, so this one is often caught."""
+
+
+def wrongly(verb):
+    """Stop, with what the text at the top says about this command."""
+    return Stop("It goes like this:\n" + "\n".join(re.findall(r"^  nape %s\b.*(?:\n {20}.*)*" % verb, __doc__, re.M)), 2)
+
+
+def say(kind, text, lines=(), to=None):
+    """One sentence, and perhaps a list under it."""
+    mark, colour = MARKS[kind]
+    if (to or sys.stdout).isatty() and not os.environ.get("NO_COLOR"): mark = "\033[%dm%s\033[0m" % (colour, mark)
+    if PLAIN: print(text, file=to, flush=True)
+    else: print("%s %s%s" % (mark, text, ":" if lines else ""), *lines, sep="\n    ", file=to, flush=True)
+
+
+def listed(names):
+    *some, last = names
+    return "%s and %s" % (", ".join(some), last) if some else last
+
+
+def shown(path):
+    """A path the way somebody would type it, such as ~/nape-pro-setup/install.sh"""
+    home = os.path.expanduser("~") + "/"
+    return "~/" + shlex.quote(path[len(home):]) if path.startswith(home) else shlex.quote(path)
+
+
+INSTALL = "Run " + shown(DIR + "/install.sh")
+
+
+def read(path):
+    """A whole file. A missing one is an empty one."""
+    try:
+        with open(path, "rb") as f: return f.read()
+    except FileNotFoundError: return b""
+
+
+def write(path, data):
+    """A whole file at once, because the app may be reading it. When settings.toml is a link to a file elsewhere, it stays one."""
+    path = os.path.realpath(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".new", "wb") as f: f.write(data)
+    os.replace(path + ".new", path)
+
+
+def run(*words, timeout=60, files=()):
+    """-> exit code, what it said, what it complained about"""
+    try: r = subprocess.run(words, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, pass_fds=files)
+    except subprocess.TimeoutExpired: return 1, "", "%s took longer than %d seconds" % (os.path.basename(words[0]), timeout)
+    except OSError as e: return 1, "", "%s: %s" % (words[0], e.strerror)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+
+def wait_for(it, seconds=2):
+    """-> whether it came true in that time"""
+    end = time.monotonic() + seconds
+    while not it():
+        if time.monotonic() > end: return False
+        time.sleep(0.1)
+    return True
+
+
+LOCKED = []                                                 # the open file of `alone`. napectl gets it too, and goes on when the terminal is closed
+
+
+@contextlib.contextmanager
+def alone(what="lock"):
+    """One at a time: a terminal, the menu and a saved file may all want something at the same moment."""
+    os.makedirs(BACKUPS, exist_ok=True)
+    with open("%s/.%s" % (BACKUPS, what), "w") as f:
+        try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not PLAIN: say("note", "Waiting for another nape command to finish")
+            fcntl.flock(f, fcntl.LOCK_EX)
+        LOCKED.append(f.fileno())
+        try: yield
+        finally: LOCKED.pop()
+
+
+# ---- the trackball, and the app in the menu bar ----
+def built():
+    if not os.path.exists(CTL): raise Stop("This isn't built yet. " + INSTALL)
+
+
+def napectl(*words, timeout=60):
+    """-> exit code, what it said, what it complained about"""
+    built()
+    return run(CTL, *words, timeout=timeout, files=LOCKED)
+
+
+def reason(code, err):
+    """Stop, with what napectl said."""
+    why = err.splitlines()[-1].replace("napectl: ", "", 1) if err else "napectl stopped with exit code %d" % code
+    return (Unplugged if "isn't plugged in" in why else Stop)(why[:1].upper() + why[1:])
+
+
+def answer(*words):
+    """What napectl says, if it can."""
+    code, out, err = napectl(*words)
+    if code: raise reason(code, err)
+    return out
+
+
+def device():
+    """What the trackball says about itself: mode, battery, buttons, firmware, speed and angle."""
+    return dict(line.split(" ", 1) for line in answer("status").splitlines())
+
+
+def running():
+    code, out, _ = run("launchctl", "print", AGENT)
+    return not code and "state = running" in out
+
+
+def elsewhere():
+    """A sentence, if the app that starts at login is in another folder: a second copy of all this, or this one before it was moved."""
+    code, program, _ = run("plutil", "-extract", "ProgramArguments.0", "raw", PLIST)
+    if code or program == APP: return ""
+    with contextlib.suppress(OSError):
+        if os.path.samefile(program, APP): return ""        # the same folder with other capital letters
+    return "The app belongs to another folder, %s. %s" % (shown(program.rpartition("/build/")[0]), INSTALL)
+
+
+def by_itself():
+    """Does the app put settings.toml to use when that changes? It goes by made/app.json, and that comes with the first `nape apply`."""
+    return running() and os.path.exists(MADE + ORDERS) and not elsewhere()
+
+
+def send(words):
+    other = elsewhere()
+    if other: raise Stop(other)
+    if not running(): raise Stop("The app isn't running: nape restart" if os.path.exists(PLIST) else "The app isn't set up on this Mac. " + INSTALL)
+    run(APP, "--send", words)
+
+
+# ---- what settings.toml comes to ----
+def settings():
+    if not os.path.exists(SETTINGS): raise Stop("There is no settings.toml yet: nape setup")
+    return read(SETTINGS)
+
+
+def places(keyboard):
+    """Where the letters and signs are on a keyboard layout. None: this Mac has no such layout."""
+    code, out, _ = napectl("keyboard", keyboard)
+    return None if code else json.loads(out)["keys"]
+
+
+@contextlib.contextmanager
+def fresh():
+    """settings.toml, and what lib/build.py makes of it: for the trackball, for the app, and the words on the cheat sheet. The last one
+    is a folder with the same three as files."""
+    raw = settings()
+    layout, app, labels = build.make(raw, places)
+    with tempfile.TemporaryDirectory(prefix="nape-") as tmp:
+        build.write(tmp, layout, app, labels)
+        yield raw, layout, app, labels, tmp
+
+
+def understood():
+    """settings.toml as a text and as a table, and what it comes to for the app. It has no mistakes then."""
+    raw = settings()
+    app = build.make(raw, places)[1]
+    return raw.decode(), build.read(raw), app
+
+
+def in_use():
+    """What the app goes by now. {} when nothing is in use yet, or when it is broken."""
+    try: return json.loads(read(MADE + ORDERS))
+    except ValueError: return {}
+
+
+# ---- the apps on this Mac ----
+def installed():
+    """name in small letters -> name. An app may be one folder down, such as those in Utilities."""
+    paths = [path for place in PLACES for deep in ("/*.app", "/*/*.app") for path in glob.glob(os.path.expanduser(place) + deep)]
+    names = [build.plain(os.path.basename(path)) for path in paths]
+    return dict({name.lower(): name for name in names}, finder="Finder")
+
+
+def in_name(word, here):
+    """The apps with this word in their name, such as Google Chrome for chrome."""
+    return [low for low in here if " %s " % word.lower() in " %s " % low]
+
+
+def near(name, here, how_near=0.6):
+    """The app that somebody may have meant, or nothing."""
+    return next((here[low] for low in in_name(name, here) + difflib.get_close_matches(name.lower(), here, 1, how_near)), "")
+
+
+def not_here(name, here, so):
+    meant = near(name, here)
+    return "%s isn't in Applications, so %s.%s" % (name, so, " Did you mean %s?" % meant if meant else "")
+
+
+def named_app(words, so, known=()):
+    """An app that somebody typed -> its name on this Mac, or the one in KNOWN, and a warning if it is neither. A part of the name is
+    enough if no other app has it."""
+    name = build.plain(" ".join(words))
+    if PLAIN: return name, ""                               # picked in the menu: it is running, so that is its name, wherever it is
+    here = {**{app.lower(): app for app in known}, **installed()}
+    same = [name.lower()] if name.lower() in here else in_name(name, here)
+    if len(same) == 1: return here[same[0]], ""
+    return name, not_here(name, here, so)
+
+
+def odd_apps(app, labels):
+    """A warning for each app that something opens and that isn't in Applications. Those in the lists of the modes are for everybody, so
+    there it takes a name that didn't come with the settings, and an app here that is called nearly the same."""
+    here, opened, usual = installed(), {}, read(DIR + "/settings.default.toml").decode()
+    for page in app["ring"]: opened.update({v["name"]: "the ring" for v in page["places"].values() if v["do"] == "app"})
+    for key in app["keys"]: opened.update({v["name"]: "a button" for v in (key, key.get("short", key)) if v["do"] == "app"})
+    for name, what in opened.items():
+        if name.lower() not in here: yield not_here(name, here, what + " can't open it")
+    for mode in labels["modes"]:
+        for name in mode["apps"]:
+            if name.lower() not in here and toml(name) not in usual and near(name, here, 0.8): yield not_here(name, here, "check its name")
+
+
+# ---- what is different on the trackball, in the words of settings.toml ----
+def reader():
+    """Knows the shortcuts for the keyboard in settings.toml, or for the American one while there is none."""
+    try: keyboard = understood()[1].get("trackball", {}).get("keyboard", "US")
+    except (Stop, Wrong): keyboard = "US"
+    return Reader(None if keyboard in ("US", "ABC") else places(keyboard), keyboard)
+
+
+def dictionary(app):
+    """The numbers on the trackball -> what settings.toml calls them"""
+    me, keys = reader(), {}
+    words = {THROUGH: "nothing of its own", 217: "scroll up", 218: "scroll down", 219: "scroll left", 220: "scroll right"}
+    asks = {does[1:]: name for names in GROUPS.values() for name, does in names.items() if str(does)[0] == "@"}
+    spots = {"/".join(names): spot for spot, names in WINDOW.items()}
+    on_trackball = {mac: key for key, mac in build.ON_MAC.items()}
+    for key in app["keys"]:                                 # the ones that only the app listens for
+        number = on_trackball[key["key"]] + sum(mod for mod, mac in build.CARBON.items() if key["mods"] & mac)
+        verb = "open" if key["do"] in ("app", "url", "folder") else key["do"]
+        words[number] = asks.get(key["do"]) or "%s %s" % (verb, spots.get(key["name"], key["name"]))
+    for name in itertools.chain(*GROUPS.values()):
+        with contextlib.suppress(Wrong): words.setdefault(me.named(name).get("code"), name)
+    for name, number in (*BY_NAME.items(), *DIGITS.items(), *me.places.items()): keys.setdefault(number, name)
+    for many in range(5):
+        for held in itertools.combinations(("ctrl", "opt", "shift", "cmd"), many):
+            for number, name in keys.items(): words.setdefault(number + sum(MODS[mod] for mod in held), "+".join((*held, name)))
+    return words
+
+
+def flat(layout):
+    """nape-layers.json with napectl's names for things: ("held", "3", "0") is what holding the first button does in mode 3."""
+    t = {}
+    for n in range(1, 9):
+        for k in layout["keymap"][n]: t["key", str(n), str(k["col"])] = k["val"]
+        for k in layout["tapHold"][n]: t["tap", str(n), str(k["col"])], t["held", str(n), str(k["col"])] = k["tap"], k["held"]
+    for p in layout["simult"]:
+        pair = "+".join(b for i, b in enumerate(build.BUTTONS) if p["cols"] >> i & 1)
+        t["pair", pair, "press"], t["pair", pair, "hold"] = p["tap"], p["held"]
+    return t
+
+
+def in_words(said, kind, layout, app):
+    """napectl's `held 3 0: device 2069, file 2566` becomes `03 in Writing: ["copy", "reload"] instead of ["copy", "paste"]`.
+    kind: what is in front of the lines that this is about, "KEPT " or "OVER " or nothing."""
+    lines = re.findall(r"^%s([a-z]+) (\S+)(?: (\S+))?: device (-|\d+), file (-|\d+)$" % kind, said, re.M)
+    if not lines: return []
+    there, wanted, words, modes, found = flat(layout), flat(layout), dictionary(app), app["names"], {}
+    for name, a, b, now, then in lines: there[name, a, b], wanted[name, a, b] = (0 if v == "-" else int(v) for v in (now, then))
+
+    def does(t, name, a, b):
+        if name in ("speed", "angle"): return t[name, a, b]
+        if name == "pair": press, hold = t.get((name, a, "press"), 0), t.get((name, a, "hold"), 0)
+        elif name in ("knob", "gesture"): press, hold = t[name, a, b], 0
+        elif t["key", a, b] == build.TAPHOLD: press, hold = t.get(("tap", a, b), 0), t.get(("held", a, b), 0)
+        else: press, hold = t["key", a, b], 0
+        both = [words.get(v, "code %d" % v) for v in (press, hold)]
+        return toml(both if hold and hold != press else both[0])
+
+    for name, a, b, _, _ in lines:                          # (what, how it is, how it should be) -> the modes in which that is so
+        mode = modes.get(a, "a mode that isn't used")
+        if name == "pair": what, mode = "+".join(sorted(a.replace("-again", "").split("+"))) + " a second time" * a.endswith("-again"), ""
+        elif name == "gesture": what, mode = "the ball rolled " + ("up", "down", "left", "right")[int(a)], ""
+        elif name == "knob": what = "the wheel turned " + ("left", "right")[int(b)]
+        elif name == "speed": what = "pointer speed"
+        elif name == "angle": what = "the angle of the ball"
+        else: what = (*build.BUTTONS, "the wheel's own key")[int(b)]
+        found.setdefault((what, does(there, name, a, b), does(wanted, name, a, b)), {})[mode] = True
+    out = []
+    for (what, now, then), where in found.items():
+        where = "" if "" in where or where.keys() >= set(modes.values()) else " in " + listed(where)
+        out.append("%s%s: %s" % (what, where, "%s instead of %s" % (now, then) if now != then else "only its timing, or its place in the list"))
+    return out
+
+
+def differences(layout, app, tmp, most=1000):
+    """What on the trackball isn't as settings.toml has it, for report()."""
+    code, out, err = napectl("check", tmp + LAYOUT, WRITTEN)
+    if code and ": device " not in out: raise reason(code, err)
+    wrong, kept = in_words(out, "", layout, app), in_words(out, "KEPT ", layout, app)
+    if kept: yield "note", KEPT, kept
+    if len(wrong) > most: wrong[most:] = ["and %d more: nape check" % (len(wrong) - most)]
+    if wrong: yield "bad", "The trackball isn't as settings.toml has it. nape apply puts this right", wrong
+    else: yield "ok", "Everything %son the trackball is as settings.toml has it" % ("else " if kept else "")
+
+
+def report(findings):
+    """Says them all. -> 1 if there is something bad among them"""
+    code = 0
+    for kind, *what in findings:
+        say(kind, *what)
+        if kind == "bad": code = 1
+    return code
+
+
+def check():
+    with fresh() as (_, layout, app, _, tmp): return report(differences(layout, app, tmp))
+
+
+def status(): return report(everything())
+
+
+def everything():
+    """All that may be wrong, and what to do about it."""
+    built()
+    other = elsewhere()
+    if other: yield "bad", other
+    elif running(): yield "ok", "The app is running"
+    elif os.path.exists(PLIST): yield "bad", "The app isn't running, so nothing opens and the buttons are the same in every app: nape restart"
+    else: yield "bad", "The app isn't set up on this Mac. " + INSTALL
+    code, behind, err = run(DIR + "/mac/build.sh", "--check")
+    if code: yield "bad", "%s. %s" % ("Not up to date: " + listed(behind.split()) if behind else err, INSTALL)
+    about = {}
+    try: about = device()
+    except Unplugged:
+        yield "bad", ("The trackball isn't plugged in. Its buttons work without the cable, but they are the same in every app then, "
+                      "and nothing on it can be checked or changed")
+    except Stop as e: yield "bad", str(e)
+    if about:
+        facts = ("%s buttons", in_use().get("names", {}).get(about["mode"], "-1")), ("battery %s%%", about["battery"]), ("pointer speed %s", about["speed"])
+        yield "ok", "The trackball is plugged in: " + ", ".join(fact % v for fact, v in facts if v != "-1")
+        if in_use().get("follow") is False: yield "note", "The buttons are the same in every app, because settings.toml has on = false under [follow]"
+        if about["buttons"] != "up":
+            yield "bad", ("%s is down, and the buttons don't change with the app in front until it is up. If nobody holds it, "
+                          "press it a few times, or pull the cable for 10 seconds" % about["buttons"])
+    with fresh() as (_, layout, app, labels, tmp):
+        same = all(read(tmp + name) == read(MADE + name) for name in FILES)
+        if not in_use(): yield "bad", "Nothing is in use yet: nape apply"
+        elif not same: yield "warn", "settings.toml has changed and isn't in use yet: nape apply"
+        elif about: yield from differences(layout, app, tmp, 8)
+        if same and not sheet.current(MADE): yield "warn", "The cheat sheet isn't up to date: nape apply"
+        for text in odd_apps(app, labels): yield "warn", text
+
+
+# ---- putting settings.toml to use ----
+def free(name, end=""):
+    """A name for a file that isn't there yet, so that none is ever written over: NAME, or NAME-2, NAME-3 and so on."""
+    return next(f for f in (name + n + end for n in itertools.chain([""], map("-{}".format, itertools.count(2)))) if not os.path.exists(f))
+
+
+def first_is_over():
+    """first.json is kept, under another name."""
+    if os.path.exists(FIRST): os.replace(FIRST, free(BACKUPS + time.strftime("/first-until-%Y%m%d-%H%M%S"), ".json"))
+
+
+def save_first():
+    """What is on the trackball, unless something from here is on it. An older first.json can be there after a write that couldn't even begin."""
+    if os.path.exists(FIRST) and (os.path.exists(WRITTEN) or os.path.exists(HALF)): return
+    now = answer("dump").encode() + b"\n"
+    if now == read(FIRST): return
+    first_is_over()
+    write(FIRST, now)
+    say("note", "What is on the trackball now is saved. To have it back one day: nape restore")
+
+
+def to_trackball(file, record=None, again="nape apply"):
+    """napectl writes only what is different, and reads all of it back. -> what it said"""
+    before = signal.signal(signal.SIGINT, signal.SIG_IGN)   # stopped half way it would leave dead buttons, so Ctrl-C has to wait
+    try: code, out, err = napectl("apply", file, *([record] if record else []), timeout=None)
+    finally: signal.signal(signal.SIGINT, before)
+    if code and "backup: " in out:                          # it had begun
+        say("bad", str(reason(code, err or out)), to=sys.stderr)
+        raise Stop("Some buttons may be wrong now. This puts them right: " + again)
+    if code: raise reason(code, err)
+    return out
+
+
+def use_it(done="", over=False):
+    """made/ is what the trackball and the app have now. So the cable can be out when nothing in it changes for the trackball.
+    done: what a command changed, in a sentence. `nape apply` has none, and looks at the trackball in any case. -> app, labels"""
+    with fresh() as (raw, layout, app, labels, tmp):
+        changed, seen, out = read(tmp + LAYOUT) != read(MADE + LAYOUT), True, ""
+        if changed or not done:
+            if not done: say("note", "Checking the trackball. Leave its buttons alone for a few seconds")
+            try:
+                save_first()
+                out = to_trackball(tmp + LAYOUT, None if over else WRITTEN)
+            except Unplugged:
+                if changed: raise
+                seen = False
+            if over and seen: write(WRITTEN, read(tmp + LAYOUT))
+        for name in FILES: write(MADE + name, read(tmp + name))
+    if read(APPLIED) not in (b"", raw): write(BEFORE, read(APPLIED))
+    write(APPLIED, raw)
+    if running(): run(APP, "--send", "reload")
+    elif os.path.exists(PLIST): say("warn", "The app isn't running, so it doesn't do its part: nape restart")
+
+    kept, lost = in_words(out, "KEPT ", layout, app), in_words(out, "OVER ", layout, app)
+    if kept and not done: say("note", KEPT, kept)
+    if lost: say("note", "Changed on the trackball itself, but settings.toml has something newer, so that is on it now", ["it was " + v for v in lost])
+    wrote = re.search(r"applied: (\d+) changed", out)
+    if wrote: how = "1 setting on the trackball was changed" if wrote[1] == "1" else "%s settings on the trackball were changed" % wrote[1]
+    else: how = "The trackball had all of it already" if seen else "The trackball isn't plugged in, so it wasn't checked"
+    say("ok", done or "settings.toml is in use. " + how)
+    return app, labels
+
+
+def draw():
+    """The cheat sheet, when it isn't up to date. That takes a few seconds, so everything else comes first."""
+    if not in_use() or sheet.current(MADE): return
+    if not PLAIN: say("note", "Drawing the cheat sheet")
+    with alone("drawing"): why = sheet.draw(MADE)
+    if why: raise Stop(why[:1].upper() + why[1:])
+
+
+def apply(over="", *, done=""):
+    if over not in ("", "--over"): raise wrongly("apply")
+    try: app, labels = use_it(done, bool(over))
+    except Unplugged:
+        then = " and it happens by itself." if by_itself() else ", then: nape apply"
+        raise Stop("The trackball isn't plugged in, so this waits. Plug in its cable" + then)
+    for text in odd_apps(app, labels): say("warn", text)
+
+
+def saved():
+    """The app runs this when settings.toml isn't the one in use. If a command changed the file, that has seen to it by now.
+    And without made/ somebody has just put something else on the trackball."""
+    if os.path.exists(MADE + ORDERS) and in_use().get("madeFrom") != hashlib.sha256(settings()).hexdigest(): apply(done="The new settings are in use")
+
+
+def change(old, new, done, odd=""):
+    """Another settings.toml, put to use. If that doesn't work the old one comes back, unless somebody saved something else meanwhile."""
+    if not in_use(): raise Stop("Nothing is in use yet: nape apply")      # or all of it would go on the trackball, and nobody asked for that
+    if settings() != old: raise Stop("settings.toml was saved by something else at this very moment, so nothing was changed. Try again")
+    write(SETTINGS, new)
+    try: use_it(done)
+    except BaseException as e:
+        if read(SETTINGS) == new: write(SETTINGS, old)
+        if not isinstance(e, Unplugged): raise
+        raise Stop("Nothing was changed: the trackball isn't plugged in, and this is kept on it. Plug in its cable and try again.")
+    if odd: say("warn", odd)
+
+
+def undo():
+    now, used = settings(), read(APPLIED)
+    back = read(BEFORE) if now == used else used            # a change that isn't in use yet is the last one too
+    if not back: raise Stop("There is nothing to go back to yet")
+    lines = difflib.unified_diff(*(text.decode(errors="replace").splitlines() for text in (now, back)), n=0, lineterm="")
+    came = [line[1:] for line in lines if line[0] == "+" and line[:3] != "+++"]
+    one = re.match(r'"?[\w+]+"? *= *[^#]{1,60}?(?= *(#.*)?$)', came[0]) if len(came) == 1 else None      # such as: pointer = 1600
+    change(now, back, "Back to " + (" ".join(one[0].split()) if one else "the settings before the last change"))
+    write(BEFORE, now)
+
+
+# ---- changing one thing in settings.toml, and leaving the rest as it is ----
+TEXT = r'"""(?:\\.|[^\\])*?"""|' + r"'''.*?'''|" + r'"(?:\\.|[^"\\\n])*"|' + r"'[^'\n]*'"
+PIECE = re.compile(TEXT + r"""|#[^\n]*|[][{},]|[^][{},#"'\s]+""", re.S)
+NAME = r"(?:[\w-]+|%s)" % TEXT
+LINE = re.compile(r"\[*\s*%s(?:\s*\.\s*%s)*\s*(?:\]+|=\s*)" % (NAME, NAME), re.S)      # [mode.Browser]   or   "04+M2" =
+BLANK = re.compile(r"(?:\s|#[^\n]*)*")
+
+
+def toml(v):
+    """A text, a number, a list or a table, the way it is written in settings.toml."""
+    if type(v) is dict: return "{ %s }" % ", ".join("%s = %s" % (name, toml(x)) for name, x in v.items())
+    return "[%s]" % ", ".join(map(toml, v)) if type(v) is list else json.dumps(v, ensure_ascii=False)
+
+
+def span(text, start):
+    """Where the value that starts here ends, and where each thing in it starts and ends if it is a list."""
+    depth, things, apart = 0, [], True
+    for m in PIECE.finditer(text, start):
+        piece = m.group()
+        if piece[0] == "#": continue
+        if piece in ("]", "}"): depth -= 1
+        if depth == 1 and piece == ",": apart = True
+        elif depth and apart: things.append([m.start(), m.end()]); apart = False
+        elif depth: things[-1][1] = m.end()
+        if piece in ("[", "{"): depth += 1
+        if not depth: return m.end(), things
+
+
+def outline(text):
+    """-> {table: where its name ends}, {table and name: where the value starts}, such as ("mode", "Browser", "apps"): 2874"""
+    tables, values, table, at = {}, {}, (), BLANK.match(text).end()
+    while at < len(text):
+        m = LINE.match(text, at)
+        path, inside = (), tomllib.loads(m.group() + ("" if text[at] == "[" else "0"))
+        while type(inside) is dict and inside: (name, inside), = inside.items(); path += (name,)
+        if text[at] == "[": table = path; tables[path] = at = m.end()
+        else: values[table + path] = m.end(); at = span(text, m.end())[0]
+        at = BLANK.match(text, at).end()
+    return tables, values
+
+
+def relist(text, start, old, new):
+    """The list that starts here, with something in it changed, added at its end or taken out. What is between the others stays. A comment
+    in it is about what is in front of it, so where that would no longer be true this gives up."""
+    end, things = span(text, start)
+    gaps = [text[b:a] for (_, b), (a, _) in zip(things, things[1:])]
+    if len(new) == len(old):
+        for (a, b), was, v in reversed([*zip(things, old, new)]):
+            if v != was: text = text[:a] + toml(v) + text[b:]
+        return text
+    if len(new) > len(old):
+        if not old: return text[:start + 1] + toml(new[0]) + text[start + 1:]
+        last, line = things[-1][1], text.rfind("\n", 0, things[-1][1]) + 1
+        if "#" in text[last:end]: raise ValueError("it would be about the new one")
+        margin = re.sub(r"\S", " ", text[line:next(a for a, _ in things if a >= line)])
+        one_a_line, full = gaps and all("\n" in gap for gap in gaps), last - line + len(toml(new[-1])) > 112
+        return text[:last] + (",\n" + margin if one_a_line or full else ", ") + toml(new[-1]) + text[last:]
+    i = next(i for i, v in enumerate(old) if v not in new)  # out with this one and the comma before or behind it
+    (a, b), last = things[i], i == len(gaps)
+    before, behind = gaps[i - 1] if i else "#", text[b:end - 1] if last else gaps[i]
+    if "\n" in before and re.match(r" *,? *#", behind): before = "#"      # the comment is about this one alone
+    if "#" in before and "#" in behind: raise ValueError("it would be gone, or about another one")
+    if "#" not in before and (last or "\n" not in before or "#" in behind): a = things[i - 1][1]
+    else: b += len(behind)
+    return relist(text[:a] + text[b:], start, old[:i] + old[i + 1:], new)
+
+
+def changed(text, path, old, value):
+    tables, values = outline(text)
+    if path not in values:                                  # it was left out
+        if path[:-1] not in tables: return "%s\n\n[%s]\n%s = %s\n" % (text.rstrip(), ".".join(path[:-1]), path[-1], toml(value))
+        at = (text + "\n").index("\n", tables[path[:-1]])
+        return "%s\n%s = %s%s" % (text[:at], path[-1], toml(value), text[at:])
+    start = values[path]
+    end = span(text, start)[0]
+    new = relist(text, start, old, value) if type(old) is type(value) is list else text[:start] + toml(value) + text[end:]
+    now = len(new) - len(text) + end                        # it ends here now, and a comment behind it stays in its column
+    moved = now - new.rfind("\n", 0, now) - (end - text.rfind("\n", 0, end))
+    room = re.compile(r" *(?=#)").match(new, now)
+    return new[:now] + " " * max(1, len(room.group()) - moved) + new[room.end():] if room else new
+
+
+def put(text, path, value):
+    """settings.toml with one value changed. Everything else stays as it was, comments too."""
+    wanted = table = tomllib.loads(text)
+    for name in path[:-1]: table = table.setdefault(name, {})
+    old, table[path[-1]] = table.get(path[-1]), value
+    try:
+        text = changed(text, path, old, value)
+        if tomllib.loads(text) == wanted: return text
+    except ValueError: pass
+    raise Stop("settings.toml is written in a way that nape can't change by itself here. To do it yourself: nape edit")
+
+
+def the_mode(word, names):
+    """The mode that somebody means. The first letters are enough."""
+    low = word.lower()
+    hits = [name for name in names if name.lower() == low] or [name for name in names if name.lower().startswith(low)]
+    if len(hits) != 1: raise Stop("There is no mode called %s. There is %s" % (word, listed(names)), 2)
+    return hits[0]
+
+
+def use(mode, *app):
+    """An app is in the list of one mode at most. Everyday has no list: it is for all the others."""
+    text, cfg, _ = understood()
+    was, modes = text, cfg.get("mode", {})
+    mode = the_mode(mode, ["Everyday", *modes])
+    app, odd = named_app(app, "check its name", [build.plain(a) for table in modes.values() for a in table.get("apps", [])])
+    if not app: raise wrongly("use")
+    for name, table in modes.items():
+        apps = table.get("apps", [])
+        others = [a for a in apps if build.plain(a).lower() != app.lower()]
+        if name == mode and others == apps: text = put(text, ("mode", name, "apps"), [*apps, app])
+        if name != mode and others != apps: text = put(text, ("mode", name, "apps"), others)
+    change(was.encode(), text.encode(), "%s gets the %s buttons from now on" % (app, mode), odd)
+
+
+def opening(text, how, app):
+    """settings.toml with another app for buttons that open one, such as "04+M2 hold". The other half of the pair stays as it is, and
+    so does what somebody called this one, unless that was the name of the app."""
+    cfg = tomllib.loads(text)
+    buttons, _, hold = how.partition(" ")
+    where = "together" if "+" in buttons else "everyday"
+    name = next(name for name in cfg[where] if name == buttons or build.pair_name(name) == tuple(buttons.split("+")))
+    value = cfg[where][name]
+    halves, half = [*value] if type(value) is list else [value], 1 if hold else 0
+    old = halves[half]
+    label, was = re.match(r"(?:([^:]{1,40}):\s+)?open\s+(.+)", (old["do"] if type(old) is dict else old).strip(), re.I).groups()
+    same = lambda label: build.plain(label or "").lower() in ("", build.plain(was).lower())
+    halves[half] = new = ("" if same(label) else label + ": ") + "open " + app
+    if type(old) is dict: halves[half] = new = {k: v for k, v in dict(old, do=new).items() if k != "label" or not same(v)}
+    return put(text, (where, name), halves if type(value) is list else new)
+
+
+def opens(*words):
+    m = re.match(r"([0m]\d)(?:\s*\+\s*([0m]\d))?\s+(hold\b\s*)?(.*)", " ".join(words), re.I)
+    if not m or not m[4]: raise wrongly("open")
+    text, _, now = understood()
+    how = "+".join(sorted(b.upper() for b in m.group(1, 2) if b)) + (" hold" if m[3] else "")
+    if how not in now["opens"]:
+        others = "These do: %s. " % listed(now["opens"]) if now["opens"] else ""
+        raise Stop("%s doesn't open an app. %sFor anything else: nape edit" % (how, others), 2)
+    app, odd = named_app([m[4]], "that does nothing until it is")
+    new = opening(text, how, app).encode()
+    if build.make(new, places)[1]["opens"].get(how) != app: raise Stop("nape open is for apps. For a folder or a web address: nape edit", 2)
+    change(text.encode(), new, "%s opens %s from now on" % (how, app), odd)
+
+
+def speed(*words):
+    text, _, app = understood()
+    normal, second = app["speeds"]["pointer"], app["speeds"]["second"]
+    if not words: return say("ok", "The speed of the pointer is %d, and %d while the second set is on" % (normal, second))
+    slow = words[0] == "second"
+    if len(words) != 1 + slow: raise wrongly("speed")
+    what, fits = build.speed
+    n = int(words[-1]) if words[-1].isdecimal() else 0
+    if not fits(n): raise Stop("The speed has to be %s" % what, 2)
+    if n == (second if slow else normal):
+        return say("ok", "settings.toml has %d already. If the trackball has something else: nape apply --over" % n)
+    new = put(text, ("speed", "second_set" if slow else "pointer"), n)
+    change(text.encode(), new.encode(), "The speed of the pointer is %d from now on%s" % (n, ", while the second set is on" if slow else ""))
+
+
+def edit():
+    settings()                                              # is it there?
+    code, _, err = run("open", "-t", SETTINGS)
+    if code: raise Stop("%s can't be opened: %s" % (shown(SETTINGS), err))
+    say("note", "Save it, and it is in use a moment later" if by_itself() else "When you have saved it: nape apply")
+
+
+# ---- nape setup ----
+LIES = """
+How does the trackball lie in front of you?
+M1 and M2 are the two buttons at one end of it.
+
+  ╭─────────╮                            ╭─────────╮
+  │ 03   04 │                            │ M2   M1 │
+  │   .-.   │   ╭────────────────────╮   │ 02   01 │   ╭────────────────────╮
+  │  (   )  │   │ M1  01  .-.   03   │   │   .-.   │   │   04   .-.  02  M2 │
+  │   '-'   │   │        (   )       │   │  (   )  │   │       (   )        │
+  │ 01   02 │   │ M2  02  '-'   04   │   │   '-'   │   │   03   '-'  01  M1 │
+  │ M1   M2 │   ╰────────────────────╯   │ 04   03 │   ╰────────────────────╯
+  ╰─────────╯                            ╰─────────╯
+       1                  2                   3                   4
+  towards you         on the left       away from you       on the right
+"""
+SIDES = (("bottom", "towards you"), ("left", "on the left"), ("top", "away from you"), ("right", "on the right"))
+CLICKS = """
+Which two buttons do you click with?
+
+  1  M1 and M2, as it came
+  2  04 and 02
+  3  two others
+"""
+APPS = """
+Two pairs of buttons open an app, and another one when you hold them.
+Type the name of an app, or press Enter for the one in brackets.
+Apple's own apps have their English names here: Messages, Notes, Calendar.
+"""
+WINDOWS = """[ring.Window]               # moves the window in front
+up           = "window maximize"
+"up right"   = "window top right"
+right        = "window right half"
+"down right" = "window bottom right"
+down         = "window center"
+"down left"  = "window bottom left"
+left         = "window left half"
+"up left"    = "window top left"
+
+"""
+
+
+def ask(question, usual, understand):
+    """Asks until the answer makes sense, three times at most. Enter is the usual answer, and so is nobody being there."""
+    for _ in range(3):
+        try: word = input(question + " ").strip()
+        except EOFError:
+            if sys.stdin.isatty(): raise KeyboardInterrupt      # Ctrl-D: somebody wants to get out of this
+            print(); word = ""
+        if not word: break
+        try: return understand(word)
+        except ValueError as e: print("  %s" % e)
+    else: say("note", "Then it is %s" % usual)
+    return understand(usual)
+
+
+def yes(word):
+    if word.lower() not in ("y", "yes", "n", "no"): raise ValueError("Type y or n.")
+    return word[0] in "yY"
+
+
+def side(word):
+    hits = [name for n, (name, where) in enumerate(SIDES, 1) if word.lower() in (str(n), name, where, *where.split())]
+    if len(hits) != 1: raise ValueError("Type 1, 2, 3 or 4.")
+    return hits[0]
+
+
+def two_buttons(word):
+    found = re.findall(r"0[1-4]|M[12]", word.upper())
+    if len(found) != 2 or found[0] == found[1]: raise ValueError("Type two of 01, 02, 03, 04, M1 and M2, such as 04 01.")
+    return found
+
+
+def clicks(word):
+    if word == "3": return ask("  Which two? The one for the left click first: [M1 M2]", "M1 M2", two_buttons)
+    return {"1": ["M1", "M2"], "2": ["04", "02"]}.get(word) or two_buttons(word)
+
+
+def trade(text, click, right):
+    """The default settings, with buttons that traded places so that these two are the click and the right click. The settings have the
+    names of buttons in quotes. A comment that names one without quotes is about the trackball itself, and stays true."""
+    roles = build.make(text.encode())[2]["roles"]
+    new = {roles["click"]: click, roles["right"]: right}
+    free = [b for b in new if b not in (click, right)]
+    new.update(zip([b for b in (click, right) if b not in new], free))
+    traded = lambda m: '"%s"' % "+".join(sorted(new.get(b, b) for b in m[1].split("+")))
+    return re.sub(r'"((?:0[1-4]|M[12])(?:\+(?:0[1-4]|M[12]))?)"', traded, text)
+
+
+def for_this_mac(text, here):
+    """What nobody has to be asked: the keyboard layout, and a page of the ring for an app that moves windows."""
+    name = json.loads(answer("keyboard"))["name"]
+    fits = put(text, ("trackball", "keyboard"), name)
+    try:
+        build.make(fits.encode(), places)
+        text = fits
+        say("note", "Your keyboard layout is called %s, so the settings go by that" % name)
+    except Wrong: say("note", "Your keyboard layout, %s, has no keys for some of the shortcuts, so the settings go by the American one" % name)
+    mover = next((here[low] for low in ("raycast", "rectangle", "rectangle pro") if low in here), "")
+    if mover:
+        before, mark, after = text.partition("[ring.Trackball]")
+        text = before + WINDOWS + mark + after
+        say("note", "%s is on this Mac, so the ring gets a page that moves windows" % mover)
+    return text
+
+
+def setup(*options):
+    if not {"--yes", "--fresh", "--no-device"}.issuperset(options): raise wrongly("setup")
+    built()
+    asks, about, here = "--yes" not in options, {}, installed()
+    question = ask if asks else lambda text, usual, understand: understand(usual)
+    heading = print if asks else lambda text: None
+    if "--no-device" not in options:
+        try: about = device()
+        except Unplugged: say("note", "The trackball isn't plugged in. That can wait until the end")
+        if about.get("angle") == "-1": answer("dump")       # firmware that is too old for this: it says so, and that is the end
+    if os.path.exists(SETTINGS) and "--fresh" not in options:
+        if not question("There is a settings.toml already. Start over? The old one is kept. [y/N]", "no", yes):
+            return say("note", "settings.toml stays as it is. To put it to use: nape apply")
+
+    heading(LIES)
+    off = lambda n: abs((build.SIDES[SIDES[n][0]] - int(about.get("angle", 0)) + 180) % 360 - 180)
+    usual = min(range(4), key=off) + 1                      # the one that is nearest to the angle on the trackball
+    lies = question("Which one is it? [%d]" % usual, str(usual), side)
+    heading(CLICKS)
+    click, right = question("Which one is it? [1]", "1", clicks)
+    text = trade(read(DIR + "/settings.default.toml").decode(), click, right)
+    text = put(text, ("trackball", "side"), lies)
+
+    def an_app(word):
+        name = build.plain(word)
+        if name.lower() in here: return here[name.lower()]
+        meant = near(name, here)
+        if meant and question("    Did you mean %s? [Y/n]" % meant, "yes", yes): return meant
+        say("warn", "%s isn't in Applications, so that does nothing until it is" % name)
+        return name
+
+    heading(APPS)
+    for how, name in build.make(text.encode())[1]["opens"].items():
+        text = opening(text, how, question("  %-15s [%s]" % (how.replace("+", " + ").replace(" hold", " held"), name), name, an_app))
+    heading("")
+    text = for_this_mac(text, here)
+    say("note", "M1 and M2 are %s, %s clicks and %s is the right click" % (dict(SIDES)[lies], click, right))
+    now = about and question("Put this on the trackball now? What is on it is saved first. [Y/n]", "yes", yes)
+    if about and not now and by_itself(): return say("note", "Nothing was changed")      # the app would put it on the trackball
+    with alone():
+        if os.path.exists(SETTINGS):
+            old = free(SETTINGS + ".before")
+            write(old, settings())
+            say("note", "The settings you had are in %s" % shown(old))
+        write(SETTINGS, text.encode())
+        say("ok", "Your settings are in %s" % shown(SETTINGS))
+        if now: apply()
+    if now: draw()
+    elif about: say("note", "To put them on the trackball: nape apply")
+    else: say("note", "Plug in the trackball's cable" + (" and they go on it by themselves" if by_itself() else ", then: nape apply"))
+
+
+# ---- the rest ----
+def backup(file=""):
+    file = os.path.abspath(file or BACKUPS + time.strftime("/nape-%Y%m%d-%H%M%S.json"))
+    if os.path.exists(file): raise Stop("%s is there already. Give it another name" % shown(file))
+    write(file, answer("dump").encode() + b"\n")
+    say("ok", "The buttons, angles and speeds are in %s. Macros aren't. Keychron's launcher can import the buttons from it" % shown(file))
+
+
+def restore(file=""):
+    source = os.path.abspath(file) if file else FIRST
+    if not os.path.isfile(source):
+        raise Stop("There is no %s%s" % (shown(source), "" if file else ", because nothing from here is on the trackball"))
+    code, out, err = napectl("check", source)               # is it such a file, and is the trackball there? Only then the app has to stop
+    if code and ": device " not in out: raise reason(code, err)
+    ran = running()
+    run("launchctl", "bootout", AGENT)                      # or it would go on changing modes, on buttons it knows nothing about
+    if not wait_for(lambda: not running()): raise Stop("The app can't be stopped, so nothing was changed. Quit it in its menu and try again.")
+    try:
+        if file: save_first()
+        if device()["mode"] != "1": answer("mode", "1")     # the trackball may be on the buttons of the app in front, and those have an angle of their own
+        to_trackball(source, again=" ".join(["nape restore", *([shown(source)] if file else [])]))
+    except BaseException:
+        if ran: wait_for(lambda: not run("launchctl", "bootstrap", AGENT.rpartition("/")[0], PLIST)[0])      # settings.toml is still in use
+        raise
+    shutil.rmtree(MADE, ignore_errors=True)                 # that was on the trackball until now
+    if file: write(WRITTEN, read(source))                   # this came from here too, so first.json stays what it is
+    else:
+        with contextlib.suppress(FileNotFoundError): os.remove(WRITTEN)
+        first_is_over()
+    say("ok", "What is in %s is on the trackball" % shown(source) if file else "The trackball is as it was before anything was put on it from here")
+    if os.environ.get("NAPE_LEAVING"): return               # uninstall.sh takes the app away in any case, and says the rest
+    if os.path.exists(PLIST): say("note", "The app is stopped, because it goes with settings.toml. To have both back: nape apply, then nape restart")
+    else: say("note", ("" if file else "You can throw away %s now. " % shown(DIR)) + "To have all of it back: %s" % shown(DIR + "/install.sh"))
+
+
+def actions(word=""):
+    """The list in lib/actions.py, two in a row, with the shortcut on this keyboard."""
+    me, low, parts = reader(), word.lower(), []
+    for group, names in GROUPS.items():
+        rows = []
+        for name in names:
+            others = [other for other, meant in ALSO.items() if meant == name]
+            if not any(low in text for text in (name, group.lower(), *others)): continue
+            try: rows.append("%-19s %s" % (name, me.named(name)["keys"]))
+            except Wrong: rows.append("%-19s not on this keyboard" % name)
+        half = (len(rows) + 1) // 2
+        both = itertools.zip_longest(rows[:half], rows[half:], fillvalue="")
+        parts.append((group, [("  %-37s %s" % row).rstrip() for row in both]))
+    wheel = ", ".join(name for name in WHEEL if low in name or low in "the wheel")
+    parts.append(("The wheel", textwrap.wrap(wheel, 78, initial_indent="  ", subsequent_indent="  ")))
+    own = ["  %-19s %s" % row for row in SENTENCES if low in " ".join(row).lower()]
+    parts.append(("With a word of your own", [textwrap.fill(row, 78, subsequent_indent=" " * 22) for row in own]))
+    parts = ["\n".join([title, *lines]) for title, lines in parts if lines]
+    if not parts: raise Stop("Nothing here has %s in it. nape actions shows everything." % word)
+    print("\n\n".join(parts))
+
+
+def keyboard():
+    mine = json.loads(answer("keyboard"))
+    name = mine["name"]
+    say("ok", "Your keyboard layout is called %s" % name)
+    if not os.path.exists(SETTINGS): return
+    has = understood()[1].get("trackball", {}).get("keyboard", "US")
+    plain = lambda name: name.replace(" ", "").lower()
+    if plain(has) in (plain(name), plain(mine["called"])) or {has, name} <= {"US", "ABC"}: say("ok", "settings.toml has the same")
+    else: say("warn", 'settings.toml has %s. To change that: nape edit, and in [trackball] write keyboard = "%s"' % (has, name))
+
+
+def mode(name):
+    names = {name: n for n, name in in_use().get("names", {}).items() if n != str(build.SECOND)}
+    if not names: raise Stop("Nothing is in use yet: nape apply")
+    wanted = the_mode(name, [*names, "auto"])
+    if wanted == "auto":
+        send("mode auto")
+        return say("ok", "The buttons follow the app in front again")
+    device()                                                # is it there?
+    send("mode " + names[wanted])
+    if not wait_for(lambda: device()["mode"] == names[wanted]): raise Stop("The trackball didn't change. Is one of its buttons down?")
+    say("ok", "%s buttons, until you change app" % wanted)
+
+
+def follow(state):
+    if state not in ("on", "off"): raise wrongly("follow")
+    send("follow " + state)
+    if state == "on": say("ok", "The buttons change with the app in front")
+    else: say("ok", "The buttons stay as they are until the app starts again. To have the Everyday ones in every app, for good: nape edit, and in [follow] write on = false")
+
+
+def test(seconds="60"):
+    if not seconds.isdecimal(): raise wrongly("test")
+    device()                                                # is it there?
+    os.execv(CTL, [CTL, "watch", seconds])
+
+
+def restart():
+    other = elsewhere()
+    if other or not os.path.exists(PLIST): raise Stop(other or "The app isn't set up on this Mac. " + INSTALL)
+    loaded = not run("launchctl", "print", AGENT)[0]
+    code, _, err = run("launchctl", *(["kickstart", "-k", AGENT] if loaded else ["bootstrap", AGENT.rpartition("/")[0], PLIST]))
+    if code or not wait_for(running): raise Stop("The app didn't start: %s" % (err.splitlines() or ["launchctl doesn't say why"])[0])
+    say("ok", "The app is running")
+
+
+COMMANDS = {"doctor": status, "setup": setup, "edit": edit, "apply": apply, "undo": undo, "use": use, "open": opens, "speed": speed,
+            "actions": actions, "mode": mode, "follow": follow, "check": check, "test": test, "keyboard": keyboard, "backup": backup,
+            "restore": restore, "restart": restart, "saved": saved}
+ASKED = ("sheet", "pdf", "ring", "live", "practice", "qr")  # the app does these
+CHANGES = ("apply", "undo", "use", "open", "speed", "saved")
+ALONE = (*CHANGES, "doctor", "check", "backup", "restore")
+
+
+def main(verb="doctor", *words):
+    if not os.getuid(): raise Stop("Run this without sudo. It needs no special rights, and its files would belong to root after that")
+    if verb in ("help", "-h", "--help") or "--help" in words: return print(__doc__.strip())
+    if verb in ASKED and not words: return send(verb)
+    if verb not in (*COMMANDS, *ASKED):
+        close = difflib.get_close_matches(verb, [*COMMANDS, *ASKED], 1, 0.7)
+        raise Stop("There is no nape %s.%s nape help lists what there is." % (verb, " Did you mean nape %s?" % close[0] if close else ""), 2)
+    try: inspect.signature(COMMANDS[verb]).bind(*words)
+    except (KeyError, TypeError): raise wrongly(verb)
+    with alone() if verb in ALONE else contextlib.nullcontext(): code = COMMANDS[verb](*words)
+    if verb in CHANGES: draw()
+    return code
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)           # `nape actions | head` ends quietly
+    try: sys.exit(main(*sys.argv[1:]))
+    except (Stop, Wrong) as e:
+        say("bad", str(e), to=sys.stderr)
+        sys.exit(getattr(e, "code", 1))
+    except KeyboardInterrupt:
+        print()
+        signal.signal(signal.SIGINT, signal.SIG_DFL)        # a script that ran this only stops too when it sees that the signal ended it
+        os.kill(os.getpid(), signal.SIGINT)
+    except OSError as e:
+        say("bad", "%s: %s" % (e.filename or "This Mac", e.strerror), to=sys.stderr)
+        sys.exit(1)

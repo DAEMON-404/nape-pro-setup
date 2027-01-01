@@ -1,0 +1,10 @@
+# yours: the settings, what is made from them, and what was on the trackball
+/settings.toml
+/settings.toml.before*
+/made/
+/backups/
+# compiled from mac/
+/build/
+__pycache__/
+.DS_Store
+*.new
